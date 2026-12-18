@@ -1,0 +1,75 @@
+openapi: 3.0.3
+info:
+  version: 0.1.16
+  title: Agent Portfolio API
+  description: API for sending tasks to the browser-enabled agent
+
+paths:
+  /health:
+    get:
+      summary: Check service health
+      responses:
+        '200':
+          description: The service is running
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - status
+                properties:
+                  status:
+                    type: string
+                    example: ok
+
+  /v1/invoke:
+    post:
+      summary: Send a task to the agent
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentRequest'
+      responses:
+        '200':
+          description: Agent response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentResponse'
+        '401':
+          description: Missing or invalid API key
+        '422':
+          description: Invalid request body
+        '502':
+          description: The agent returned no text response
+        '503':
+          description: API authentication is not configured
+
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+  schemas:
+    AgentRequest:
+      type: object
+      required:
+        - message
+      properties:
+        message:
+          type: string
+          minLength: 1
+          maxLength: 10000
+          description: Task for the browser-enabled agent
+    AgentResponse:
+      type: object
+      required:
+        - response
+      properties:
+        response:
+          type: string

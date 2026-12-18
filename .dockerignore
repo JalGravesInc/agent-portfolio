@@ -1,0 +1,13 @@
+.git
+.venv
+__pycache__
+*.py[cod]
+.pytest_cache
+tests
+requirements-dev.txt
+requirements.in
+Makefile
+swagger.yaml
+.editorconfig
+Dockerfile
+.envrc

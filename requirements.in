@@ -1,0 +1,8 @@
+bedrock-agentcore
+fastapi
+httpx2
+nest-asyncio
+playwright
+strands-agents
+strands-harness
+uvicorn

@@ -1,0 +1,114 @@
+# Agent Portfolio
+
+A FastAPI service that accepts tasks and runs a Strands agent using Amazon Bedrock and the Amazon Bedrock AgentCore Browser.
+
+## How it works
+
+1. `POST /v1/invoke` validates a JSON message and requires the `X-API-Key` header.
+2. The service creates a Bedrock model client and an ephemeral AgentCore Browser session.
+3. Strands Harness runs the request with a Playwright tool that can navigate, click, fill fields, and read page text.
+4. The service returns the agent's text response and closes the browser session.
+
+Each request gets a new agent and browser session; browser state and console logins do not persist across requests. The request body must not contain passwords, MFA codes, session cookies, or other credentials. Browser actions are guided by the agent instructions, but those instructions are not a security boundary; do not expose this service publicly without appropriate authentication, network controls, and human approval for consequential actions.
+
+## Repository layout
+
+- [app/main.py](./app/main.py) defines the FastAPI endpoints, API-key check, browser tool, and per-request agent lifecycle.
+- [requirements.in](./requirements.in) lists direct dependencies; [requirements.txt](./requirements.txt) contains pinned dependencies used by Docker.
+- [Dockerfile](./Dockerfile) installs dependencies and starts Uvicorn as a non-root user.
+- [swagger.yaml](./swagger.yaml) describes the HTTP API and supplies the image version used by the Makefile.
+- [Makefile](./Makefile) provides dependency compilation and image build/publish helpers.
+- [tests/test_api.py](./tests/test_api.py) covers the API routes and authentication behavior.
+
+## Requirements
+
+- Python 3.12 for local development (the Docker image uses Python 3.12)
+- An AWS identity available to the process through the AWS SDK credential chain, preferably an IAM role
+- Amazon Bedrock access to the configured model
+- IAM permissions for invoking that model and starting/stopping and connecting to an AgentCore Browser session
+- Docker for container builds
+
+See the [AgentCore Browser guide](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/browser-tool.html) for current browser-region and IAM requirements. Do not put AWS credentials or web-console credentials in this repository or in API requests.
+
+## Configure and run locally
+
+Create and activate a virtual environment, then install the pinned dependencies:
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+Set the API key and, optionally, the AWS region and model ID:
+
+```bash
+export AGENT_API_KEY='replace-with-a-long-random-secret'
+export AWS_REGION='us-east-1'
+export BEDROCK_MODEL_ID='us.amazon.nova-2-lite-v1:0'
+```
+
+`AGENT_API_KEY` is required for `/v1/invoke`; if it is unset, the endpoint responds with `503`. The region defaults to `us-east-1` (`AWS_REGION` takes precedence over `AWS_DEFAULT_REGION`), and the model defaults to `us.amazon.nova-2-lite-v1:0`. AWS credentials are not accepted by the API; configure them for the server process using your organization's normal AWS identity method.
+
+Start the development server:
+
+```bash
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+- Health check: `http://127.0.0.1:8000/health`
+- Interactive API documentation: `http://127.0.0.1:8000/docs`
+- Generated OpenAPI document: `http://127.0.0.1:8000/openapi.json`
+- The checked-in API description is [swagger.yaml](./swagger.yaml).
+
+## API usage
+
+Send a task as a JSON `message` and include the API key in the `X-API-Key` header:
+
+```bash
+curl -X POST http://127.0.0.1:8000/v1/invoke \
+  -H "X-API-Key: $AGENT_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"message":"Open https://example.com and summarize the page"}'
+```
+
+Successful responses have this shape:
+
+```json
+{"response": "The page says ..."}
+```
+
+Messages must contain non-whitespace text and be no longer than 10,000 characters. Browser page text returned to the agent is limited to 12,000 characters. Requests missing or using an invalid API key receive `401`; invalid request bodies receive `422`.
+
+## Build and run with Docker
+
+Build the image from the repository root:
+
+```bash
+docker build -t agent-portfolio:0.1.16 .
+```
+
+Run it with the API key and AWS region configured:
+
+```bash
+docker run --rm -p 8000:8000 \
+  -e AGENT_API_KEY \
+  -e AWS_REGION=us-east-1 \
+  -e BEDROCK_MODEL_ID=us.amazon.nova-2-lite-v1:0 \
+  agent-portfolio:0.1.16
+```
+
+The container runs as a non-root user and starts Uvicorn on port `8000`. Change the region/model values if needed. The container also needs AWS credentials through an appropriate runtime role or the AWS SDK credential chain. Do not bake credentials into the image; use a role for deployed workloads.
+
+The `make build` target derives the image tag from `swagger.yaml` and the current Git commit, and builds for `linux/x86_64`; it requires Docker, Git, and `yq`. `make build_no_cache` builds without Docker's cache. `make publish` and `make latest` push images to the configured Docker Hub repository—review the target and registry credentials before running them.
+
+## Tests and dependency updates
+
+Run the API tests with the standard library test runner:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+`requirements.in` lists top-level dependencies; `requirements.txt` is the pinned install file. `make compile` snapshots the current `requirements.txt` to `requirements-dev.txt`, then compiles a new `requirements.txt` from `requirements.in` using `pip-compile`. Use a current `pip-tools` release compatible with the installed `pip` version when compiling.
