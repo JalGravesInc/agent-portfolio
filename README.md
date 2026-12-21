@@ -5,11 +5,11 @@ A FastAPI service that accepts tasks and runs a Strands agent using Amazon Bedro
 ## How it works
 
 1. `POST /v1/invoke` validates a JSON message and requires the `X-API-Key` header.
-2. The service creates a Bedrock model client and an ephemeral AgentCore Browser session.
-3. Strands Harness runs the request with a Playwright tool that can navigate, click, fill fields, and read page text.
-4. The service returns the agent's text response and closes the browser session.
+2. The service creates a Bedrock model client with a 1,024-token output limit and gives the agent a lazy Playwright browser tool. The harness's other built-in tools are disabled to avoid unnecessary tool/model calls.
+3. Strands Harness answers ordinary prompts directly. If a task needs website interaction or current website content, the agent can call the async Playwright browser tool, which starts an ephemeral AgentCore Browser session on demand and keeps browser operations on the agent's event loop.
+4. The service returns the agent's text response and closes any browser resources it opened.
 
-Each request gets a new agent and browser session; browser state and console logins do not persist across requests. The request body must not contain passwords, MFA codes, session cookies, or other credentials. Browser actions are guided by the agent instructions, but those instructions are not a security boundary; do not expose this service publicly without appropriate authentication, network controls, and human approval for consequential actions.
+Each request gets a new agent. A browser session is created only when the agent uses the browser tool; browser state and console logins do not persist across requests. The request body must not contain passwords, MFA codes, session cookies, or other credentials. Browser actions are guided by the agent instructions, but those instructions are not a security boundary; do not expose this service publicly without appropriate authentication, network controls, and human approval for consequential actions.
 
 ## Repository layout
 
@@ -62,6 +62,16 @@ uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 - Generated OpenAPI document: `http://127.0.0.1:8000/openapi.json`
 - The checked-in API description is [swagger.yaml](./swagger.yaml).
 
+## Logs
+
+The app writes request method, path, status, duration, and a generated request ID to the Uvicorn logs. Agent logs include the selected Bedrock region/model and lifecycle timings; throttling errors are identified by request ID. Request bodies, API keys, browser content, and browser inputs are not logged by the app. In Docker, view output with:
+
+```bash
+docker logs -f agent-portfolio
+```
+
+Use the `X-Request-ID` response header to match completed requests to their server log entries. For unhandled exceptions, the app logs the generated ID before re-raising; Uvicorn's generated 500 response may not include that header.
+
 ## API usage
 
 Send a task as a JSON `message` and include the API key in the `X-API-Key` header:
@@ -99,7 +109,7 @@ docker run --rm -p 8000:8000 \
   agent-portfolio:0.1.16
 ```
 
-The container runs as a non-root user and starts Uvicorn on port `8000`. Change the region/model values if needed. The container also needs AWS credentials through an appropriate runtime role or the AWS SDK credential chain. Do not bake credentials into the image; use a role for deployed workloads.
+The image installs `libatomic1`, a native library required by Playwright's Node driver. The container runs as a non-root user and starts Uvicorn on port `8000`. Change the region/model values if needed. The container also needs AWS credentials through an appropriate runtime role or the AWS SDK credential chain. Do not bake credentials into the image; use a role for deployed workloads.
 
 The `make build` target derives the image tag from `swagger.yaml` and the current Git commit, and builds for `linux/x86_64`; it requires Docker, Git, and `yq`. `make build_no_cache` builds without Docker's cache. `make publish` and `make latest` push images to the configured Docker Hub repository—review the target and registry credentials before running them.
 
