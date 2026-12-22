@@ -4,71 +4,80 @@
 
 Let a user mention the bot in a Slack channel (and optionally message it directly), have the existing Strands agent process the request, and receive the response in the same Slack thread.
 
-This plan describes an implementation; no Slack app, credentials, dependencies, or application code have been added.
+The first-release integration described below is implemented in the application and deployment template. Creating/installing a Slack app, provisioning AWS resources, and supplying runtime secrets remain operator tasks; no Slack app or credentials were created as part of this work.
 
 ## Current application
 
 - [app/main.py](../app/main.py) exposes `/health` and `POST /v1/invoke`. The API route authenticates callers with `AGENT_API_KEY`, then calls the asynchronous `run_agent(message, request_id)`.
 - `run_agent` builds a Bedrock model and a Strands Harness agent for each request. It disables Harness memory and sessions, and supplies a custom, lazy AgentCore Browser tool.
-- The agent returns one text response. There is no Slack event endpoint, Slack SDK dependency, persistent job queue, or Slack installation/token configuration.
-- The [Dockerfile](../Dockerfile) runs the API as a non-root user. A Slack request URL requires a publicly reachable HTTPS endpoint if using Events API HTTP delivery.
+- Bolt for Python receives channel mentions from one configured workspace over Socket Mode.
+- Mention events are placed on SQS before acknowledgement. The application polls the queue, records idempotency/response state in DynamoDB, invokes the existing agent, and posts a bounded plain-text reply in the originating thread.
+- [infra/slack-events.tf](../infra/slack-events.tf) defines the queue, dead-letter queue, and DynamoDB table. Runtime Slack settings are documented in the [README](../README.md#slack-integration).
+- The [Dockerfile](../Dockerfile) runs the API as a non-root user. Slack requires outbound HTTPS and secure WebSocket access.
 
-## Recommended first version
+## Implemented first version
 
-Use the Slack Events API over HTTPS, integrated into the existing FastAPI process with Slack Bolt for Python's async app and a compatible ASGI adapter. Begin with channel mentions only (`app_mention`) and reply in a thread. This is a conservative starting scope: the bot receives only messages directed to it, rather than reading all messages in channels.
+The application receives `app_mention` events over an outbound WebSocket and replies in the originating thread.
 
-Do not run the model inline before acknowledging Slack. Slack expects event requests to be acknowledged promptly and may retry unacknowledged deliveries. The endpoint should verify and enqueue each event, return success, and let a worker run the agent and post the reply.
+The listener queues work before acknowledging the envelope. Model calls run in the worker so they do not delay acknowledgment.
 
 ### Event-to-reply flow
 
 1. A user mentions the installed bot in a channel where the bot is present.
-2. Slack POSTs an `app_mention` event to `/slack/events`.
-3. Slack Bolt verifies the request signature using the raw request body and `SLACK_SIGNING_SECRET`; it handles Slack's URL-verification challenge.
+2. Slack sends an `app_mention` envelope over the authenticated connection.
+3. Bolt dispatches the event to the listener, which checks the workspace and optional channel allowlist.
 4. The handler validates the event type and required fields, ignores bot-generated messages, and submits a normalized job to a durable queue.
-5. The endpoint acknowledges the event after it has been safely accepted into the queue.
+5. The listener acknowledges the event after it has been safely accepted into the queue.
 6. A worker deduplicates the event, removes the bot mention from the prompt, and calls the existing `run_agent` function.
 7. The worker posts the result with Slack's `chat.postMessage`, using the source channel and the original message timestamp as `thread_ts`.
-8. The worker records completion or failure, and logs correlation IDs without logging message text, tokens, or secrets.
+8. The worker records completion and logs correlation IDs without logging message text, tokens, or secrets.
 
-For production reliability, use a durable queue (for example, Amazon SQS) and a persistent idempotency/job record. A process-local background task or in-memory queue is simpler for a local proof of concept but can lose accepted work on restart and should not be treated as reliable delivery.
+The integration uses Amazon SQS and a DynamoDB idempotency/job record. A saved response avoids rerunning the agent when Slack message delivery fails. A process crash in the small window after Slack accepts a reply but before DynamoDB records completion can still produce a duplicate Slack reply; delivery is at-least-once, not exactly-once.
+
+## Operator setup still required
+
+1. Deploy `infra/slack-events.tf` and configure the runtime with the stack's queue URL and table name.
+2. Install the [Slack app manifest](../infra/slack-manifest.json) in one workspace and generate an app-level token with `connections:write`.
+3. Store `SLACK_APP_TOKEN` and `SLACK_BOT_TOKEN` using the deployment's secret manager; set `SLACK_TEAM_ID`. Optionally set `SLACK_ALLOWED_CHANNEL_IDS`.
+4. Grant the runtime role queue send/receive/delete/change-visibility actions and DynamoDB get/put/update actions on only these resources.
+5. Monitor the SQS dead-letter queue and configure an alarm. No direct-message support, multi-workspace OAuth flow, long-term memory, or conversation sessions are enabled.
 
 ## Implementation phases
 
-### 1. Decide product and deployment scope
+### 1. Product and deployment scope
 
-- Confirm whether the initial bot is for one Slack workspace or multiple installations.
-- Start with channel mentions only. Add direct messages as a separate follow-up; they use `message.im` and require additional event permissions.
-- Choose where to run the public HTTPS endpoint and worker, and whether a managed queue such as SQS is available.
-- Decide whether a Slack conversation should resume by thread, whether facts should persist across threads, and what retention/deletion policy is acceptable. These are different capabilities (sessions versus long-term memory); neither should be enabled implicitly.
+- The initial implementation is configured for one workspace and channel mentions only. Add direct messages only as an explicitly scoped follow-up; they use `message.im` and require additional event permissions.
+- The web process also runs one sequential queue worker. Each replica adds another worker; coordinate deployment scaling with Bedrock quota and queue throughput.
+- The implementation does not resume a conversation or persist long-term agent memory. Decide separately whether sessions or memory are needed; these features have different retention and isolation implications.
 
-### 2. Create and configure a Slack app
+### 2. Create and configure a Slack app (operator task)
 
 - Create a Slack app in a development workspace and add a bot user.
-- Enable Event Subscriptions and configure `/slack/events` as its HTTPS Request URL.
+- Enable Socket Mode and Event Subscriptions. No public Request URL is needed.
 - Subscribe to `app_mention`; add `message.im` only if direct-message support is approved.
 - Request the least permissions needed: `app_mentions:read` for mentions and `chat:write` to post replies. For direct messages, request the additional scope documented for the selected DM event.
-- Install the app into the workspace and store its signing secret and bot token in the deployment's secret manager, not in source control or Docker image layers.
-- Complete Slack's URL verification challenge through the Events API handler.
+- Install the app into the workspace and store its app-level token and bot token in the deployment's secret manager, not in source control or Docker image layers.
+- Generate an app-level token with the `connections:write` scope.
 
-### 3. Add Slack ingress and validation
+### 3. Slack ingress and validation (implemented)
 
-- Add the Slack Bolt dependency to `requirements.in`, compile the lock/pinned dependency file, and install it in the runtime image.
-- Integrate Bolt's async request handler with FastAPI at `/slack/events`; keep the existing `/v1/invoke` authentication and behavior unchanged.
-- Configure Bolt request verification with `SLACK_SIGNING_SECRET`. Do not replace signature validation with Slack's legacy verification token or the app's `AGENT_API_KEY`.
-- Verify request timestamps to reject stale/replayed requests; process exact raw body bytes when validating signatures.
-- Validate the event envelope, allow only explicitly subscribed event types, ignore bot messages and unsupported message subtypes, and normalize mentions before passing text to the agent.
-- Never trust a Slack-supplied workspace, user, channel, or thread ID as authorization to access another tenant's stored state.
+- Added Slack Bolt and its async HTTP dependency to `requirements.in` and the compiled `requirements.txt`.
+- FastAPI connects the async Socket Mode handler at startup and closes it on shutdown. API-key authentication for `/v1/invoke` is unchanged.
+- Bolt waits for the listener to finish before acknowledging each envelope.
+- The handler accepts only `app_mention`, ignores bot/subtype and empty mentions, removes mention syntax, and enforces the configured workspace and optional channel allowlist.
+- The current deployment is intentionally single-workspace; a future multi-workspace installation must use per-workspace OAuth/token storage and authorization.
 
-### 4. Queue jobs and process them safely
+### 4. Queue jobs and process them safely (implemented)
 
-- Define a small job schema containing Slack `event_id`, workspace ID, channel ID, message timestamp, user ID, and normalized prompt. Do not include signing secrets or bot tokens.
-- Acknowledge only after the queue accepts the job. Keep queue failures visible so Slack can retry rather than falsely reporting success.
-- Make processing idempotent using the Slack `event_id`; event deliveries can be retried. Prevent two workers from processing the same event at once.
-- Limit concurrency and apply per-workspace or per-user rate limits so Slack bursts do not overwhelm Bedrock quotas or exhaust model budgets.
-- Set explicit processing timeouts and retry policies. Avoid posting duplicate replies when a worker retries after the agent completed but before Slack accepted the reply.
-- Reuse `run_agent` rather than duplicating model, browser, or response-extraction logic. Refactor it only as needed to accept a conversation/session identifier and any per-request context.
+- Queue jobs contain Slack `event_id`, workspace, channel, user, thread timestamp, and normalized prompt; they exclude app-level tokens and bot tokens.
+- The listener acknowledges only after SQS accepts a job. If sending fails, it leaves the envelope unacknowledged for Slack retry.
+- DynamoDB conditionally claims jobs by Slack `event_id`; leases prevent concurrent processing of the same event and allow recovery after a worker crash.
+- The worker handles one message at a time per process, supports an optional channel allowlist, and enforces a DynamoDB fixed-window per-user request limit (default 10/minute). Each additional replica can still add Bedrock concurrency for different users.
+- SQS long polling uses a 25-second read timeout and the worker extends visibility and the DynamoDB lease while processing. The queue redrives after five unsuccessful receives.
+- The generated response is saved before posting; retrying a failed Slack post reuses it instead of invoking the model again. A crash after Slack accepts the post but before completion is recorded can still duplicate a reply.
+- The worker calls the existing `run_agent` without adding session or memory state.
 
-### 5. Format and send responses
+### 5. Format and send responses (implemented)
 
 - Post replies using `chat.postMessage` with the original channel ID and parent `thread_ts`, so the response stays with the request.
 - Keep replies within Slack's message limits; split long agent output into bounded chunks or provide a short response with an approved link to longer output.
@@ -76,7 +85,7 @@ For production reliability, use a durable queue (for example, Amazon SQS) and a 
 - Send a brief progress acknowledgment only if needed; avoid publishing intermediate chain-of-thought or tool details.
 - If the agent fails, send a safe, concise failure response and retain diagnostic details only in server logs keyed by request/event ID.
 
-### 6. Choose conversation continuity and persistence
+### 6. Conversation continuity and persistence (deferred)
 
 - **No continuity (simplest):** keep `session=False` and treat every Slack message as an independent request.
 - **Thread continuity:** map a stable key derived from `team_id`, `channel_id`, and the root `thread_ts` to a Strands session ID. Do not use a raw client-provided session ID. Keep the mapping and session storage durable across container restarts.
@@ -84,36 +93,31 @@ For production reliability, use a durable queue (for example, Amazon SQS) and a 
 - The current container launcher uses ephemeral container execution semantics in local Docker examples. Any file-backed session or memory state needs a durable volume or a supported shared storage backend. Multiple replicas must share state safely; a local file on one container is not sufficient.
 - Treat restored session contents as trusted application data: restrict who can write them, avoid session-ID collisions, and never allow one Slack workspace/user to select another's session.
 
-### 7. Configure deployment and observability
+### 7. Configure deployment and observability (operator follow-up)
 
-- Add `SLACK_SIGNING_SECRET` and `SLACK_BOT_TOKEN` as runtime secrets. Use the platform's secret manager; do not print their values or pass them in user-facing API requests.
-- Expose the Slack endpoint over HTTPS and configure the Slack Request URL. Keep `/v1/invoke`'s API-key protection separate from Slack's signature validation.
-- Grant the runtime AWS identity only the extra permissions required by the chosen queue, persistent store, and existing Bedrock/AgentCore calls.
-- Log request/event IDs, workspace ID (or a safe hash), event type, queue outcome, processing duration, and Slack API status. Do not log full Slack messages, model prompts/responses, tokens, or signing secrets.
-- Add metrics and alerts for signature failures, event retries/duplicates, queue depth/age, agent errors/throttles, Slack API failures, and processing latency.
+- `infra/slack-events.tf` provisions encrypted SQS and DynamoDB resources with a DLQ and a 30-day idempotency TTL. The operator must deploy it and configure its outputs.
+- Set `SLACK_APP_TOKEN`, `SLACK_BOT_TOKEN`, `SLACK_TEAM_ID`, `SLACK_EVENTS_QUEUE_URL`, and `SLACK_JOBS_TABLE` through the deployment's secret/configuration system.
+- Allow outbound HTTPS and secure WebSocket connections to Slack.
+- Grant the runtime AWS identity only SQS send/receive/delete/change-visibility and DynamoDB get/put/update access on these resources, in addition to the existing Bedrock/AgentCore permissions.
+- Application logs avoid message bodies, model prompts/responses, and secrets. Operators should still add alarms for queue depth/age, DLQ messages, agent errors/throttles, Slack API failures, and processing latency.
 
-### 8. Test and roll out
+### 8. Test and roll out (integration rollout remains)
 
-- Unit-test valid/invalid/stale signatures, URL challenge handling, mention parsing, unsupported events, bot-message filtering, and event validation.
-- Test that Slack is acknowledged after enqueue and before a deliberately slow `run_agent` finishes.
-- Test duplicate delivery, queue failures, worker retries, model throttling, Slack `chat.postMessage` failures, and safe error replies.
-- Test that thread replies use the root thread timestamp and that one workspace/user cannot resume another's session or memory.
-- Run integration tests in a development Slack workspace with a non-production Bedrock account/model budget.
-- Deploy behind HTTPS, install the app only to the test workspace, monitor failures and usage, then expand workspace access deliberately.
+- Unit tests cover Socket Mode startup, shutdown, enqueue failure, mention parsing, queue-before-ack ordering, workspace filtering, duplicate job handling, response retry, and safe agent failures.
+- Integration tests against a real development Slack workspace and AWS queue/model remain an operator rollout task.
+- Install the app only to a test workspace, monitor errors/usage/DLQ, and expand access deliberately.
 
-## Key decisions before implementation
+## Future decisions
 
-1. Channel mentions only, or mentions plus direct messages?
-2. One workspace, or multi-workspace installs and OAuth/token storage?
-3. Is a durable queue required for the first release? Production recommendation: yes.
-4. Should each Slack thread have a resumable session? Should any facts persist across threads?
-5. What retention and deletion guarantees apply to messages, session files, and memories?
+- Whether to expand beyond one workspace and channel mentions; direct messages and multi-workspace OAuth need separate implementation work.
+- Whether threads should resume sessions or persist long-term memory, and what consent, isolation, retention, and deletion guarantees those features require.
+- What operational alarms, dashboards, and integration rollout gates to add for the target deployment.
 
 ## References
 
 - [Strands Harness in this application](../app/main.py)
 - [Slack Events API](https://docs.slack.dev/apis/events-api/)
-- [Slack HTTP request URLs and URL verification](https://docs.slack.dev/apis/events-api/using-http-request-urls/)
+- [Slack Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode/)
 - [Verifying requests from Slack](https://docs.slack.dev/authentication/verifying-requests-from-slack/)
 - [`app_mention` event and required scope](https://docs.slack.dev/reference/events/app_mention/)
 - [`message.im` event and required scope](https://docs.slack.dev/reference/events/message.im/)

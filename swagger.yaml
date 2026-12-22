@@ -49,6 +49,7 @@ paths:
         '503':
           description: API authentication is not configured
 
+
 components:
   securitySchemes:
     ApiKeyAuth:

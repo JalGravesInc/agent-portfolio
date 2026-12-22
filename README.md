@@ -19,6 +19,7 @@ Each request gets a new agent. A browser session is created only when the agent 
 - [swagger.yaml](./swagger.yaml) describes the HTTP API and supplies the image version used by the Makefile.
 - [Makefile](./Makefile) provides dependency compilation and image build/publish helpers.
 - [tests/test_api.py](./tests/test_api.py) covers the API routes and authentication behavior.
+- [infra/slack-events.tf](./infra/slack-events.tf) provisions the durable Slack event queue, dead-letter queue, and idempotency table.
 
 ## Requirements
 
@@ -90,6 +91,42 @@ Successful responses have this shape:
 ```
 
 Messages must contain non-whitespace text and be no longer than 10,000 characters. Browser page text returned to the agent is limited to 12,000 characters. Requests missing or using an invalid API key receive `401`; invalid request bodies receive `422`.
+
+## Slack integration
+
+The optional Slack Events API integration accepts bot mentions in one configured workspace and replies in the original message thread. It is disabled when none of the five required Slack settings are present; partial configuration prevents the application from starting. It does not enable direct messages, session history, or long-term memory.
+
+1. Deploy the queue and event-state table using CloudFormation. The current `infra/slack-events.tf` file contains CloudFormation YAML despite its extension.
+
+   ```bash
+   aws cloudformation deploy \
+     --template-file infra/slack-events.tf \
+     --stack-name agent-portfolio-slack-events
+   ```
+
+   Use the stack outputs for `SLACK_EVENTS_QUEUE_URL` and `SLACK_JOBS_TABLE`. The queue has a dead-letter queue after five unsuccessful deliveries; monitor and review that queue.
+
+2. In [Slack app settings](https://api.slack.com/apps), enable Socket Mode and Event Subscriptions. Subscribe to the bot event `app_mention` and grant `app_mentions:read` and `chat:write`. See [the app manifest](./infra/slack-manifest.json) for these settings. Install the app in one workspace and reinstall after scope changes. Under Basic Information, generate an app-level token with `connections:write`. Switching to Socket Mode stops HTTP delivery, so coordinate the switch with service startup.
+
+3. Configure the following values as runtime environment variables/secrets:
+
+   - `SLACK_APP_TOKEN`: app-level token (`xapp-...`) with `connections:write`
+   - `SLACK_BOT_TOKEN`: installed app's bot token
+   - `SLACK_TEAM_ID`: the one allowed workspace ID
+   - `SLACK_EVENTS_QUEUE_URL`: queue URL from CloudFormation
+   - `SLACK_JOBS_TABLE`: table name from CloudFormation
+   - `SLACK_ALLOWED_CHANNEL_IDS`: optional comma-separated allowlist; unset means any channel where the bot is mentioned and installed
+   - `SLACK_USER_REQUESTS_PER_MINUTE`: optional positive integer per-user limit; defaults to `10`
+
+   The process also needs the application's existing AWS permissions plus `sqs:SendMessage`, `sqs:ReceiveMessage`, `sqs:DeleteMessage`, and `sqs:ChangeMessageVisibility` on the event queue, and `dynamodb:GetItem`, `dynamodb:PutItem`, and `dynamodb:UpdateItem` on the jobs table. Use the AWS SDK credential chain or a runtime role; never put tokens in source control or an image.
+
+4. Allow outbound HTTPS and secure WebSockets to Slack. Restart Uvicorn with the updated environment. Invite the bot to an allowed channel and mention it to check for a threaded reply. No public Slack endpoint, Request URL, or signing secret is required.
+
+FastAPI opens the Socket Mode connection at startup and closes it on shutdown. Mention events are queued before being acknowledged; a worker then calls the same agent used by `/v1/invoke` and posts a plain-text, bounded response into the source thread. Event IDs are deduplicated in DynamoDB, and an agent response is stored until Slack accepts the reply so a retry does not repeat the model call. A crash after Slack accepts a reply but before the job is marked complete can still cause a duplicate reply.
+
+The queue and table contain user prompts and, temporarily, agent responses. SQS and DynamoDB server-side encryption are enabled by the template; queue messages can remain for up to 14 days (including in the dead-letter queue), while DynamoDB removes completed response text and expires job records after 30 days (DynamoDB TTL deletion is asynchronous). Restrict access to both resources and define any additional retention requirements before production use. Logs include event IDs and error types, not message content or secret values.
+
+The worker processes one job at a time per application replica. A DynamoDB fixed-window counter enforces `SLACK_USER_REQUESTS_PER_MINUTE` per user across replicas. Restrict channels with `SLACK_ALLOWED_CHANNEL_IDS`; scaling replicas still increases possible concurrent Bedrock calls across different users, so account for model quotas.
 
 ## Build and run with Docker
 

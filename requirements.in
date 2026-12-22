@@ -1,8 +1,11 @@
+aiohttp
 bedrock-agentcore
+boto3
 fastapi
 httpx2
 nest-asyncio
 playwright
+slack-bolt
 strands-agents
 strands-harness
 uvicorn

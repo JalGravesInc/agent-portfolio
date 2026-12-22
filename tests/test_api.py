@@ -20,6 +20,12 @@ class AgentApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"status": "ok"})
 
+    @patch.dict(os.environ, {}, clear=True)
+    def test_slack_http_route_is_absent(self) -> None:
+        response = self.client.post("/slack/events", json={})
+
+        self.assertEqual(response.status_code, 404)
+
     @patch.dict(os.environ, {"AGENT_API_KEY": "test-key"})
     @patch(
         "app.main.run_agent",

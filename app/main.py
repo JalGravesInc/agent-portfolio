@@ -1,17 +1,20 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import secrets
 import time
-from contextlib import AsyncExitStack
-from typing import TYPE_CHECKING, Awaitable, Callable, Literal
+from contextlib import AsyncExitStack, asynccontextmanager
+from typing import TYPE_CHECKING, AsyncGenerator, Awaitable, Callable, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field, field_validator
+
+from app.slack_integration import SlackIntegration
 
 if TYPE_CHECKING:
     from playwright.async_api import Page
@@ -27,7 +30,32 @@ api_key_header = APIKeyHeader(
     scheme_name="ApiKeyAuth",
     auto_error=False,
 )
-app = FastAPI(title="Agent Portfolio API", version="0.1.16")
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
+    integration = SlackIntegration.from_env(run_agent)
+    if integration is None:
+        yield
+        return
+
+    try:
+        await integration.connect()
+        worker = asyncio.create_task(integration.run_worker(), name="slack-queue-worker")
+        try:
+            yield
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+    finally:
+        await integration.close()
+
+
+app = FastAPI(
+    title="Agent Portfolio API",
+    version="0.1.16",
+    lifespan=lifespan,
+)
 
 
 @app.middleware("http")
